@@ -670,7 +670,7 @@
 
           <section class="panel-sec">
             <h2>書き出し</h2>
-            <p class="note" id="exportInfo">写真を開くと、書き出しサイズがここに表示されます。書き出しは元の解像度（切り抜き後）でJPEG化します。</p>
+            <p class="note" id="exportInfo">写真を開くと、書き出しサイズがここに表示されます。書き出しは元の解像度（切り抜き後）でJPEG化します。単体書き出しでは共有シートが開きます（対応環境のみ）。一括書き出しはダウンロードで保存されます。</p>
           </section>
         </aside>
       </div>
@@ -2933,7 +2933,7 @@ function updateExportInfo() {
   if (!photo) return;
   const c = state.crop;
   const w = Math.round(c.w * photo.width), h = Math.round(c.h * photo.height);
-  $("#exportInfo").textContent = "書き出しサイズ: " + w + " × " + h + " px（元の解像度・切り抜き後）。JPEG画質は上のツールバーで選べます。";
+  $("#exportInfo").textContent = "書き出しサイズ: " + w + " × " + h + " px（元の解像度・切り抜き後）。JPEG画質は上のツールバーで選べます。単体書き出しでは共有シートが開きます（対応環境のみ。使えない場合はダウンロードで保存されます）。一括書き出しはダウンロードで保存されます。";
 }
 
 const fileInput = $("#fileInput");
@@ -3985,7 +3985,44 @@ function entryExportData(e) {
     maskCombined: e.maskCombined || null
   };
 }
-function exportEntry(e, quality) {
+function downloadBlob(blob, filename) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+/* JPEG blob の保存: 単体書き出しではまず Web Share API（共有シート）を試し、
+   使えない・失敗した場合は <a download> にフォールバックする。
+   戻り値: "share" | "download" | "cancelled"（AbortError はエラー扱いしない） */
+async function saveExportBlob(blob, filename, preferShare) {
+  if (preferShare) {
+    try {
+      if (typeof File !== "undefined" && typeof navigator !== "undefined" &&
+          typeof navigator.canShare === "function" && typeof navigator.share === "function") {
+        const file = new File([blob], filename, { type: "image/jpeg" });
+        let can = false;
+        try { can = navigator.canShare({ files: [file] }); } catch (e) { can = false; }
+        if (can) {
+          try {
+            await navigator.share({ files: [file] });
+            return "share";
+          } catch (err) {
+            if (err && err.name === "AbortError") return "cancelled";
+            // NotAllowedError（レンダリングに時間がかかりユーザー操作の有効期限を過ぎた場合など）
+            // やその他の共有失敗は、ダウンロード方式にフォールバックする
+          }
+        }
+      }
+    } catch (e) { /* 共有が使えない環境ではダウンロードへフォールバック */ }
+  }
+  downloadBlob(blob, filename);
+  return "download";
+}
+function exportEntry(e, quality, opts) {
+  const preferShare = !!(opts && opts.preferShare);
   return new Promise(resolve => {
     const data = entryExportData(e);
     const c = data.crop;
@@ -4012,26 +4049,39 @@ function exportEntry(e, quality) {
     ex.render(data.params, c, {});
     state.hsl = saved.hsl; state.grading = saved.grading; state.curve = saved.curve;
     maskState.params = saved.mp;
-    ec.toBlob(blob => {
+    ec.toBlob(async blob => {
       if (!blob) { resolve(false); return; }
-      const a = document.createElement("a");
       const base = (e.name || "photo").replace(/\.[^.]+$/, "");
-      a.href = URL.createObjectURL(blob);
-      a.download = base + "-developed.jpg";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-      resolve({ name: a.download, w: outW, h: outH, size: blob.size });
+      const filename = base + "-developed.jpg";
+      let method = "download";
+      try {
+        method = await saveExportBlob(blob, filename, preferShare);
+      } catch (err) {
+        // saveExportBlob 内でフォールバック済みだが、万一の場合はダウンロードを試みる
+        try { downloadBlob(blob, filename); method = "download"; } catch (e2) { resolve(false); return; }
+      }
+      if (method === "cancelled") {
+        resolve({ name: filename, w: outW, h: outH, size: blob.size, method: "cancelled", cancelled: true });
+        return;
+      }
+      resolve({ name: filename, w: outW, h: outH, size: blob.size, method: method });
     }, "image/jpeg", quality);
   });
 }
 $("#btnExport").addEventListener("click", async () => {
   if (!photo || !engine || !currentEntry) return;
   const q = parseFloat($("#qualitySel").value) || 0.92;
-  const r = await exportEntry(currentEntry, q);
-  if (r) toast("書き出しました: " + r.name + "（" + r.w + " × " + r.h + " px / " + fmtBytes(r.size) + "）");
-  else toast("書き出しに失敗しました");
+  const r = await exportEntry(currentEntry, q, { preferShare: true });
+  if (!r) { toast("書き出しに失敗しました"); return; }
+  if (r.method === "cancelled") {
+    // 共有シートをキャンセルした場合はエラー扱いせず静かに終了する
+    return;
+  }
+  if (r.method === "share") {
+    toast("共有シートから保存しました: " + r.name + "（" + r.w + " × " + r.h + " px / " + fmtBytes(r.size) + "）");
+  } else {
+    toast("ダウンロードで保存しました: " + r.name + "（" + r.w + " × " + r.h + " px / " + fmtBytes(r.size) + "）。ブラウザのダウンロード先をご確認ください");
+  }
 });
 
 /* ---------------- 初期化 ---------------- */
@@ -4481,12 +4531,17 @@ $("#btnBatchExport").addEventListener("click", async () => {
   const q = parseFloat($("#qualitySel").value) || 0.92;
   let ok = 0;
   for (let i = 0; i < targets.length; i++) {
-    toast("一括書き出し中… " + (i + 1) + " / " + targets.length + " 枚目（" + targets[i].name + "）");
-    const r = await exportEntry(targets[i], q);
-    if (r) ok++;
+    toast("一括書き出し中… " + (i + 1) + " / " + targets.length + " 枚目（" + targets[i].name + "）をダウンロードしています");
+    // 一括書き出しは共有シートが1枚ずつになるため、従来どおりダウンロード方式を使う
+    const r = await exportEntry(targets[i], q, { preferShare: false });
+    if (r && r.method !== "cancelled") ok++;
     await new Promise(res => setTimeout(res, 400));
   }
-  toast("一括書き出しが完了しました（" + ok + " / " + targets.length + " 枚）");
+  if (ok) {
+    toast("一括書き出しが完了しました（" + ok + " / " + targets.length + " 枚）。ダウンロードで保存しました。ブラウザのダウンロード先をご確認ください");
+  } else {
+    toast("一括書き出しに失敗しました");
+  }
 });
 $("#btnApplyToAll").addEventListener("click", () => {
   if (!currentEntry) { toast("まず写真を開いてください"); return; }
