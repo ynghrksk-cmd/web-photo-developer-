@@ -532,7 +532,7 @@
           </section>
 
           <section class="panel-sec">
-            <h2>基本補正 <span class="right"><button class="mini-btn" id="btnAuto" type="button">自動</button></span></h2>
+            <h2>基本補正 <span class="right"><button class="mini-btn" id="btnHdr" type="button" title="ハイライトを下げてシャドウを持ち上げ、白／黒レベルとコントラスト・明瞭度で締めるHDR風のトーン調整をワンタップで適用します">HDR風</button> <button class="mini-btn" id="btnAuto" type="button">自動</button></span></h2>
             <div class="chips" id="wbChips">
               <button class="chip active" data-wb="shot" type="button">撮影時の設定</button>
               <button class="chip" data-wb="auto" type="button">自動</button>
@@ -3437,6 +3437,19 @@ $("#btnAutoAll").addEventListener("click", () => runAutoCorrection("all"));
 $("#btnAutoTone").addEventListener("click", () => runAutoCorrection("tone"));
 $("#btnAutoWB").addEventListener("click", () => runAutoCorrection("wb"));
 $("#btnAutoColor").addEventListener("click", () => runAutoCorrection("color"));
+
+/* HDR風: 自動補正（明るさだけ）と同じ作法で、トーン系キーだけを
+   絶対値で上書きする。露光量・WB・色など他の調整はそのまま残し、
+   適用後も各スライダーで微調整できる。 */
+const HDR_PARAMS = { contrast: 15, highlights: -70, shadows: 70, whites: 15, blacks: -25, clarity: 25 };
+$("#btnHdr").addEventListener("click", () => {
+  if (!photo) { toast("まず写真を開いてください"); return; }
+  Object.assign(state.params, HDR_PARAMS);
+  state.preset = null; markActivePreset();
+  syncSliders(); requestRender();
+  pushHistory("HDR風");
+  toast("HDR風を適用しました（ハイライト -70 ・ シャドウ +70 ・ 白 +15 / 黒 -25）。各スライダーで微調整できます");
+});
 $("#btnAutoBatch").addEventListener("click", () => {
   if (!library.length) { toast("まず写真を開いてください"); return; }
   if (currentEntry) saveCurrentEntry();
