@@ -3057,9 +3057,12 @@ document.querySelectorAll("#wbChips .chip").forEach(ch => {
    自動補正（Lightroomモバイルの「自動」相当を目指す実装）
    元画像（補正前）を縮小して全画素を解析し、
    1) シーン判定（ローキー/ハイキー/逆光/かすみ/人物/風景…）
-   2) トーン: パーセンタイル基準で露光量→白/黒点→コントラスト
+   2) トーン: 目標中央値は元の明るさに適応させ（夕景・夜の雰囲気を
+      残す）、パーセンタイル基準で露光量→白/黒点→コントラスト
       →シャドウ/ハイライトの順に決め、シェーダ近似式で再シミュ
-      レーションして白飛ばし/黒つぶれを検証し一度引き戻す
+      レーションして白飛ばし/黒つぶれを検証し一度引き戻す。
+      夕暮れの公園の参照写真でLightroomモバイル自動の結果に
+      近づくよう各係数を調整済み（2026-12-14）
    3) WB: 無彩色画素のグレー推定＋明部ニュートラル推定を合成し、
       シェーダのWBゲイン式を対数領域で逆算（夕景は残すよう減衰）
    4) 色: 彩度分布から自然な彩度/彩度を決定（肌色は保護）
@@ -3184,6 +3187,12 @@ function collectAutoStats(src) {
   }
   blockStd.sort((a, b) => a - b);
   const pct = q => autoPct(sortedLum, q);
+  const skinRatio = skinCnt / n;
+  const skyRatio = skyCnt / Math.max(Math.floor(n * 0.42), 1);
+  /* 夕景の暖色の建物・地面は肌色判定に大量に引っかかる。空が見えていて
+     肌色が画面の35%超なら人物ではなく暖色の被写体とみなし、露光・
+     シーン判定・ディテール保護には使わない（skinRatio 自体は元の値のまま残す） */
+  const skinRatioEff = (skinRatio > 0.35 && skyRatio >= 0.12) ? 0 : skinRatio;
   return {
     w, h, n, lums,
     mean: sumLum / n, meanSat: sumSat / n, medSat: autoPct(sortedSat, 0.5),
@@ -3193,8 +3202,8 @@ function collectAutoStats(src) {
     clipS: clipS / n, clipH: clipH / n, clipChan: clipChan / n,
     shadowRatio: shadowCnt / n, highRatio: highCnt / n,
     highSatRatio: highSatCnt / n, lowSatRatio: lowSatCnt / n,
-    skinRatio: skinCnt / n, skinMed: skinLums.length ? skinLums[Math.floor(skinLums.length / 2)] : 0,
-    skyRatio: skyCnt / Math.max(Math.floor(n * 0.42), 1), greenRatio: greenCnt / n, warmRatio: warmCnt / n,
+    skinRatio, skinRatioEff, skinMed: skinLums.length ? skinLums[Math.floor(skinLums.length / 2)] : 0,
+    skyRatio, greenRatio: greenCnt / n, warmRatio: warmCnt / n,
     rangeRobust: pct(0.95) - pct(0.05),
     edgeMean: gradN ? gradSum / gradN : 0,
     noiseStd: blockStd.length ? blockStd[Math.floor(blockStd.length / 2)] : 0,
@@ -3211,13 +3220,17 @@ function classifyAutoScene(st) {
   const isHighKey = st.p50 > 0.60 && st.p10 > 0.25;
   const isBacklit = st.shadowRatio > 0.20 && st.highRatio > 0.11 && st.rangeRobust > 0.62;
   const isFoggy = st.p05q > 0.15 && st.rangeRobust < 0.54 && st.meanSat < 0.30;
-  let id = "normal", label = "標準的なシーン", target = 0.46, targetMean = 0.47;
-  if (isNight) { id = "night"; label = "夜景・暗いシーン"; target = 0.32; targetMean = 0.34; }
-  else if (isLowKey) { id = "lowkey"; label = "ローキー（暗めの雰囲気を保持）"; target = 0.34; targetMean = 0.36; }
+  /* 目標中央値は元の明るさに応じて上下させる。暗い夕景・夜は雰囲気を
+     残して控えめに持ち上げ、明るい写真は無理に暗くしない
+     （Lightroomの自動補正の挙動に合わせた適応ターゲット） */
+  const baseTarget = clamp(0.25 + st.p50 * 0.55, 0.32, 0.52);
+  let id = "normal", label = "標準的なシーン", target = baseTarget, targetMean = baseTarget + 0.01;
+  if (isNight) { id = "night"; label = "夜景・暗いシーン"; target = Math.min(baseTarget, 0.33); targetMean = target + 0.01; }
+  else if (isLowKey) { id = "lowkey"; label = "ローキー（暗めの雰囲気を保持）"; target = baseTarget - 0.015; targetMean = baseTarget - 0.005; }
   else if (isHighKey) { id = "highkey"; label = "ハイキー（明るいシーン）"; target = 0.57; targetMean = 0.58; }
-  else if (isBacklit) { id = "backlit"; label = "逆光気味（明暗差が大きい）"; target = 0.44; targetMean = 0.45; }
-  else if (isFoggy) { id = "foggy"; label = "かすみ・霧気味（コントラスト不足）"; target = 0.47; targetMean = 0.48; }
-  else if (st.skinRatio >= 0.13) { id = "portrait"; label = "人物中心"; }
+  else if (isBacklit) { id = "backlit"; label = "逆光気味（明暗差が大きい）"; target = baseTarget - 0.01; targetMean = baseTarget; }
+  else if (isFoggy) { id = "foggy"; label = "かすみ・霧気味（コントラスト不足）"; target = baseTarget + 0.01; targetMean = baseTarget + 0.02; }
+  else if (st.skinRatioEff >= 0.13) { id = "portrait"; label = "人物中心"; }
   else if (st.skyRatio >= 0.16 || st.greenRatio >= 0.20) { id = "landscape"; label = "屋外・風景"; }
   return { id, label, target, targetMean, isNight, isLowKey, isHighKey, isBacklit, isFoggy };
 }
@@ -3251,16 +3264,16 @@ function computeAuto(st) {
   let expMed = Math.log2(scene.target / Math.max(st.p50, 0.015));
   let expMean = Math.log2(scene.targetMean / Math.max(st.mean, 0.015));
   let exposure = expMed * 0.72 + expMean * 0.28;
-  if (st.skinRatio >= 0.06 && st.skinMed > 0.02) {
+  if (st.skinRatioEff >= 0.06 && st.skinMed > 0.02) {
     const skinExp = Math.log2(0.52 / st.skinMed);
-    const wgt = Math.min(0.40, st.skinRatio * 1.8);
+    const wgt = Math.min(0.40, st.skinRatioEff * 1.8);
     exposure = exposure * (1 - wgt) + skinExp * wgt;
   }
   exposure = clamp(exposure * 0.9, -1.8, 1.8);
   const gain = Math.pow(2, exposure);
   const pA = q => clamp((q === 0.004 ? st.p02 : q === 0.996 ? st.p998 : q === 0.95 ? st.p95 : q === 0.05 ? st.p05q : q === 0.10 ? st.p10 : st.p90) * gain, 0, 1);
   let whites = clamp((0.988 - pA(0.996)) / 0.22 * 100 * 0.85, -65, 65);
-  let blacks = clamp((0.012 - pA(0.004)) / 0.22 * 100 * 0.85, -65, 65);
+  let blacks = clamp((0.012 - pA(0.004)) / 0.22 * 100 * 0.55, -65, 65);
   /* 白飛ばしが多い写真では、白レベルを上げると再び飛ぶので必ず引き下げる */
   if (st.clipH > 0.02) whites = Math.min(whites, -Math.round(clamp((st.clipH - 0.01) * 900, 8, 45)));
   if (st.clipChan > 0.10 && st.clipH > 0.008) whites = Math.min(whites, -6);
@@ -3269,15 +3282,22 @@ function computeAuto(st) {
   if (scene.isFoggy) { blacks *= 0.55; whites *= 0.75; }
   if (scene.isHighKey) blacks *= 0.55;
   const drA = pA(0.95) - pA(0.05);
-  let contrast = clamp((0.70 - drA) * 115, -38, 58);
+  /* シェーダのコントラストは効きが強くシャドウを潰しやすいので、
+     自動では弱めに留め、明暗の調整はシャドウ/ハイライト側で行う */
+  let contrast = clamp((0.64 - drA) * 70, -38, 18);
   if (scene.isFoggy) contrast += 8;
   if (scene.isBacklit) contrast -= 6;
-  let shadows = clamp((0.20 - pA(0.10)) * 215, -55, 78);
+  if (st.skinRatioEff >= 0.12) contrast = Math.min(contrast, 10); // 肌の階調を守る
+  /* シャドウはLightroom自動のようにしっかり持ち上げる（中央値は
+     検証パスで目標に寄せるので、持ち上げ分は主に暗部に効く） */
+  let shadows = clamp((0.31 - pA(0.10)) * 360, -55, 85);
   if (scene.isLowKey || scene.isNight) shadows *= 0.5;
   if (scene.isHighKey) shadows = clamp(shadows, -25, 45);
   if (scene.isBacklit) shadows = clamp(shadows * 1.12 + 8, -55, 85);
   if (st.clipS > 0.05) shadows = clamp(shadows + 10, -55, 85);
-  let highlights = clamp((0.83 - pA(0.90)) * 215, -85, 34);
+  /* ハイライトは明るくする方向にはほぼ振らない（露光＋白レベルで足りる）。
+     明部が強い写真ではしっかり抑える */
+  let highlights = clamp((0.60 - pA(0.90)) * 180, -85, 6);
   if (st.clipH > 0.025) highlights = clamp(highlights - 16, -90, 34);
   const tone = {
     exposure: Math.round(clamp(exposure, -2, 2) / 0.05) * 0.05,
@@ -3287,8 +3307,8 @@ function computeAuto(st) {
   };
   /* 検証パス: 近似シミュレーションで目標から外れたら一度だけ引き戻す */
   let sim = autoSimStats(st.lums, tone);
-  if (Math.abs(sim.med - scene.target) > 0.035) {
-    tone.exposure = Math.round(clamp(tone.exposure + clamp(Math.log2(scene.target / Math.max(sim.med, 0.02)), -0.28, 0.28) * 0.75, -2, 2) / 0.05) * 0.05;
+  if (Math.abs(sim.med - scene.target) > 0.02) {
+    tone.exposure = Math.round(clamp(tone.exposure + clamp(Math.log2(scene.target / Math.max(sim.med, 0.02)), -0.28, 0.28) * 0.85, -2, 2) / 0.05) * 0.05;
     sim = autoSimStats(st.lums, tone);
   }
   if (sim.clipH > 0.030) { tone.highlights = clamp(tone.highlights - 14, -100, 100); tone.whites = clamp(tone.whites - 8, -100, 100); }
@@ -3316,8 +3336,10 @@ function computeAuto(st) {
         const a = ng / nr, b = ng / nb;
         let T = (Math.log(a) - Math.log(b)) / 0.28;
         let U = -(Math.log(a) + Math.log(b)) / 0.26;
-        if (st.warmRatio > 0.34 && T < 0) T *= 0.72; // 夕景などの暖かさは残す
-        T *= 0.82; U *= 0.82;                        // 雰囲気を残すため控えめに中和
+        /* 暖色シーンを冷たく中和しすぎない。空が見える夕景は暖かさを
+           ほぼ残し、室内のタングステン光などはある程度補正する */
+        if (st.warmRatio > 0.34 && T < 0) T *= st.skyRatio >= 0.10 ? 0.20 : 0.55;
+        T *= 0.75; U *= 0.75;                        // 雰囲気を残すため控えめに中和
         wb = {
           temp: Math.round(clamp(T * 100, -65, 65)),
           tint: Math.round(clamp(U * 100, -45, 45)),
@@ -3327,11 +3349,13 @@ function computeAuto(st) {
     }
   }
   /* ---- 色 ---- */
-  let vibrance = clamp((0.335 - st.meanSat) * 165, -22, 52);
-  if (st.skinRatio > 0.10) vibrance = Math.min(vibrance, 30);
+  /* トーン調整自体で色は濃くなるので、彩度は抜きすぎない範囲で。
+     色の薄い写真では自然な彩度をしっかり上げる */
+  let vibrance = clamp((0.42 - st.meanSat) * 110, -12, 52);
+  if (st.skinRatioEff > 0.10) vibrance = Math.min(vibrance, 30);
   if (scene.isFoggy) vibrance += 7;
-  let saturation = clamp((0.30 - st.meanSat) * 72, -16, 20);
-  if (st.highSatRatio > 0.22) saturation -= 6;
+  let saturation = clamp((0.36 - st.meanSat) * 55, -16, 20);
+  if (st.highSatRatio > 0.22) saturation -= 3;
   /* ---- ディテール ---- */
   const haze = clamp((st.p05q - 0.05) * 1.9 + (0.52 - st.rangeRobust) * 0.55 + (0.24 - st.meanSat) * 0.35, 0, 1);
   /* ハイキー（雪景色など）の持ち上がった暗部は「かすみ」と誤判定しやすいので弱める。
@@ -3340,7 +3364,7 @@ function computeAuto(st) {
   if (scene.isHighKey) dehaze = Math.round(dehaze * 0.25);
   else if (scene.isNight) dehaze = Math.round(dehaze * 0.4);
   else if (!scene.isFoggy) dehaze = Math.min(dehaze, 22);
-  const isPortrait = st.skinRatio >= 0.12;
+  const isPortrait = st.skinRatioEff >= 0.12;
   let clarity, texture;
   if (isPortrait) {
     clarity = Math.round(clamp(st.edgeMean * 90 - 4, -8, 10));
@@ -3408,7 +3432,7 @@ function showAutoInfo(res, applied, modeLabel) {
   const s1 = document.createElement("span");
   s1.className = "scene"; s1.textContent = res.scene.label;
   el.appendChild(s1);
-  el.appendChild(document.createTextNode(" と判定（明暗差 " + st.rangeRobust.toFixed(2) + " / 白飛ばし " + (st.clipH * 100).toFixed(1) + "% / 黒つぶれ " + (st.clipS * 100).toFixed(1) + "% / 肌色 " + Math.round(st.skinRatio * 100) + "%）" + kelvinTxt + "。"));
+  el.appendChild(document.createTextNode(" と判定（明暗差 " + st.rangeRobust.toFixed(2) + " / 白飛ばし " + (st.clipH * 100).toFixed(1) + "% / 黒つぶれ " + (st.clipS * 100).toFixed(1) + "% / 肌色 " + Math.round(st.skinRatioEff * 100) + "%）" + kelvinTxt + "。"));
   el.appendChild(document.createElement("br"));
   const b = document.createElement("b");
   b.textContent = modeLabel + ": " + applied.join(" ・ ");
@@ -3440,15 +3464,18 @@ $("#btnAutoColor").addEventListener("click", () => runAutoCorrection("color"));
 
 /* HDR風: 自動補正（明るさだけ）と同じ作法で、トーン系キーだけを
    絶対値で上書きする。露光量・WB・色など他の調整はそのまま残し、
-   適用後も各スライダーで微調整できる。 */
-const HDR_PARAMS = { contrast: 15, highlights: -70, shadows: 70, whites: 15, blacks: -25, clarity: 25 };
+   適用後も各スライダーで微調整できる。
+   自動補正の後に当てると全体がわずかに落ち着き、明部を抑えて
+   暗部を持ち上げる。コントラストと黒レベルを強くするとこの
+   シェーダではシャドウが潰れるので、締めは明瞭度側に寄せて控えめに。 */
+const HDR_PARAMS = { contrast: 5, highlights: -55, shadows: 45, whites: 5, blacks: -5, clarity: 25 };
 $("#btnHdr").addEventListener("click", () => {
   if (!photo) { toast("まず写真を開いてください"); return; }
   Object.assign(state.params, HDR_PARAMS);
   state.preset = null; markActivePreset();
   syncSliders(); requestRender();
   pushHistory("HDR風");
-  toast("HDR風を適用しました（ハイライト -70 ・ シャドウ +70 ・ 白 +15 / 黒 -25）。各スライダーで微調整できます");
+  toast("HDR風を適用しました（ハイライト -55 ・ シャドウ +45 ・ 白 +5 / 黒 -5）。各スライダーで微調整できます");
 });
 
 /* 柔らか: HDR風と対になるワンタップ調整。コントラスト・明瞭度・
