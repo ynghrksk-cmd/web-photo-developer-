@@ -532,7 +532,7 @@
           </section>
 
           <section class="panel-sec">
-            <h2>基本補正 <span class="right"><button class="mini-btn" id="btnHdr" type="button" title="ハイライトを下げてシャドウを持ち上げ、白／黒レベルとコントラスト・明瞭度で締めるHDR風のトーン調整をワンタップで適用します">HDR風</button> <button class="mini-btn" id="btnAuto" type="button">自動</button></span></h2>
+            <h2>基本補正 <span class="right"><button class="mini-btn" id="btnHdr" type="button" title="ハイライトを下げてシャドウを持ち上げ、白／黒レベルとコントラスト・明瞭度で締めるHDR風のトーン調整をワンタップで適用します">HDR風</button> <button class="mini-btn" id="btnSoft" type="button" title="コントラスト・明瞭度・テクスチャ・かすみ除去を下げ、黒を浮かせて彩度を控えめにし、色温度を少し暖かくする柔らかい仕上がりをワンタップで適用します">柔らか</button> <button class="mini-btn" id="btnAuto" type="button">自動</button></span></h2>
             <div class="chips" id="wbChips">
               <button class="chip active" data-wb="shot" type="button">撮影時の設定</button>
               <button class="chip" data-wb="auto" type="button">自動</button>
@@ -3449,6 +3449,24 @@ $("#btnHdr").addEventListener("click", () => {
   syncSliders(); requestRender();
   pushHistory("HDR風");
   toast("HDR風を適用しました（ハイライト -70 ・ シャドウ +70 ・ 白 +15 / 黒 -25）。各スライダーで微調整できます");
+});
+
+/* 柔らか: HDR風と対になるワンタップ調整。コントラスト・明瞭度・
+   テクスチャ・かすみ除去を下げ、黒レベルを上げて黒を浮かせ、白と
+   ハイライトも少し抑えて階調を穏やかにする。彩度は控えめに。
+   色温度だけはWB補正を壊さないよう現在値から +8 暖かくする
+   （他のキーはHDR風と同じく絶対値で上書き）。露光量などは残す。 */
+const SOFT_PARAMS = { contrast: -25, highlights: -25, shadows: 20, whites: -15, blacks: 30, texture: -30, clarity: -35, dehaze: -25, vibrance: -8, saturation: -12 };
+const SOFT_TEMP_WARM = 8;
+$("#btnSoft").addEventListener("click", () => {
+  if (!photo) { toast("まず写真を開いてください"); return; }
+  Object.assign(state.params, SOFT_PARAMS);
+  state.params.temp = clamp(state.params.temp + SOFT_TEMP_WARM, -100, 100);
+  state.wb = "custom"; syncWbChips();
+  state.preset = null; markActivePreset();
+  syncSliders(); syncKelvin(); requestRender();
+  pushHistory("柔らか");
+  toast("柔らかを適用しました（コントラスト -25 ・ 明瞭度 -35 ・ 黒 +30 ・ 彩度 -12 ・ 色温度 +8）。各スライダーで微調整できます");
 });
 $("#btnAutoBatch").addEventListener("click", () => {
   if (!library.length) { toast("まず写真を開いてください"); return; }
